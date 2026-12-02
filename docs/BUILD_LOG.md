@@ -57,3 +57,28 @@ First run scored Accessibility 96 (`link-in-text-block`); fixed as noted above.
 - Live form test (sample + both contact forms) passed with 303s; test rows erased via the maintenance hook.
 - Search Console TXT record added at `@` together with the SPF record.
 - Hostinger connector sign-in expired during the error-log check; error log not yet read.
+
+## 2026-12-02 — Form spam fix
+
+### Step 1: what was enforced (code audit)
+- **Enforced on the server for both endpoints** (`/sample-request/`, `/contact-submit/`): honeypot, signed timestamp with the 3-second minimum and 24-hour maximum, CSRF token bound to the render, same-origin check, disposable-domain list, rate limits. Nothing relied on HTML alone.
+- **Gaps that let spam through:**
+  - Tokens were stateless and reusable: a bot could fetch a page once, wait 3 seconds and post with the same `ts`/`csrf` pair for 24 hours.
+  - The contact acknowledgement repeated the visitor's whole message, company and countries to whatever address was typed, so the form could be used to send spam to third parties under our name.
+  - Rate limits counted only accepted submissions, and each address could receive up to 3 visitor emails a day.
+  - Turnstile support existed but was never active (no keys), and the CSP lacked `connect-src` for it.
+  - Hard failures showed an error page, telling bots which check they hit.
+  - Behind the Hostinger CDN, `REMOTE_ADDR` may be a CDN address (to be confirmed with `spam_summary`'s `proxy_headers_seen`); `CLIENT_IP_HEADER` can now name the header that carries the visitor IP.
+- **Stored data:** the analysis of the stored leads and messages (which form, links, keywords, repeated IP hashes, timing) needs the Hostinger connector, whose sign-in has expired. A PII-free `{"spam_summary": true}` maintenance job was added to produce it; findings will be added here.
+
+### What changed
+- Pipeline for every form: Turnstile → hard checks → field validation → combined rate limit → content flags.
+- **Turnstile** (Managed mode, one widget per form, `data-action` per form): verified server-side against `siteverify` with the secret and visitor IP before anything is saved or emailed; fails closed with "Please try again, or email maher@lodgingeo.com." Keys are read only from `lodgingeo-config.php`; without them the forms keep working on the other checks and log a warning. CSP allows `https://challenges.cloudflare.com` in `script-src`, `frame-src` and `connect-src` when enabled.
+- **Hard failures** (honeypot, too fast, bad timestamp/CSRF, cross-origin, rate limit): saved with `is_spam = 1` and `spam_reason`, no email, normal success response. Spam leads never get a working download link.
+- **Content flags** (2+ links in the message, a link in the name or company, a term from `data/spam_terms.txt`): saved with `is_spam = 1`, no auto-reply, owner email subject starts `[Lodgingeo][Possible spam]`.
+- **Outgoing mail:** the acknowledgement now says only "We got your message and will reply within 24 hours.", signed Ahmed Maher, Lodgingeo, and repeats nothing but the name. At most one acknowledgement or sample email per address per 24 hours; visitor emails go out only after every check passes.
+- **Rate limit:** 5 saved submissions per IP hash per hour across all forms (spam included), 3 per email per day.
+- Schema v2 adds `is_spam` and `spam_reason` to `leads` and `messages`.
+- Bootstrap now invalidates the opcode cache when it installs a new server config, so a new config takes effect at once.
+- Privacy page mentions Cloudflare Turnstile; forms show a `<noscript>` hint with the email address.
+- Smoke test: 989 checks, using only Cloudflare's published Turnstile test keys (always-pass `1x…AA`, always-fail `2x…AA`, dummy token).
