@@ -495,6 +495,16 @@ ok(message_row('s@example.com') === [], 'erased message is gone');
 [$st] = req('GET', '/.lodgingeo-maintenance.json');
 ok(in_array($st, [403, 404], true), 'maintenance job path is denied');
 
+// Reclassify stored rows with the current content rules (flags only, deletes nothing).
+pdo()->exec("UPDATE leads SET is_spam = 0, spam_reason = NULL WHERE email = 'nm@example.com'");
+$before = count_rows('leads');
+file_put_contents("$tmp/job.json", json_encode(['reclassify' => true, 'ip_check' => true, 'spam_summary' => true]));
+req('GET', '/faq/');
+$rep = json_decode((string) @file_get_contents("$tmp/report.json"), true);
+ok(($rep['reclassified']['leads']['link_in_name'] ?? 0) === 1 && (lead_row('nm@example.com')['spam_reason'] ?? '') === 'link_in_name' && count_rows('leads') === $before, 'reclassify marks flagged rows and deletes nothing');
+ok(($rep['ip_check']['client_ip_used'] ?? '') === '127.0.0.1' && isset($rep['spam_summary']['leads']['distinct_ip_hashes']), 'ip_check and distinct_ip_hashes are reported');
+ok(!str_contains((string) json_encode($rep['spam_summary'] ?? []), '@example.com'), 'spam_summary contains no email addresses');
+
 // Backup and restore.
 file_put_contents("$tmp/job.json", json_encode(['export' => true]));
 req('GET', '/faq/');
