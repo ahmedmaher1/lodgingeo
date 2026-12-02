@@ -68,7 +68,7 @@ function lead_by_token(string $token): ?array
 
 function token_valid(?array $lead): bool
 {
-    return $lead !== null && $lead['token_expires_at'] > now_utc() && (int) $lead['download_count'] < 5;
+    return $lead !== null && empty($lead['is_spam']) && $lead['token_expires_at'] > now_utc() && (int) $lead['download_count'] < 5;
 }
 
 function render_invalid_token(): void
@@ -84,13 +84,14 @@ function render_invalid_token(): void
 function render_thank_you(string $token): void
 {
     $lead = lead_by_token($token);
-    if (!token_valid($lead)) {
+    $spam = $lead !== null && !empty($lead['is_spam']);
+    if (!$spam && !token_valid($lead)) {
         render_invalid_token();
         return;
     }
     render_page([
         'tpl' => 'thank-you', 'path' => '/hotel-database-sample/thank-you/', 'noindex' => true, 'nocache' => true,
-        'parent' => '/hotel-database-sample/', 'crumb' => 'Thank you', 'lead' => $lead, 'ready' => sample_available(),
+        'parent' => '/hotel-database-sample/', 'crumb' => 'Thank you', 'lead' => $lead, 'ready' => !$spam && sample_available(),
         'title' => 'Thank you — Lodgingeo hotel data sample', 'desc' => 'Your Lodgingeo hotel data sample request was received.',
         'h1' => 'Thank you',
     ]);

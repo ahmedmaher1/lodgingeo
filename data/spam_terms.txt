@@ -1,0 +1,12 @@
+# Content flags for the website forms (case-insensitive, whole words; a trailing s/es also matches).
+# A match saves the submission with is_spam = 1, sends no auto-reply, and tags the owner email [Possible spam].
+SEO
+backlinks
+guest post
+link building
+rank your website
+web design services
+crypto
+casino
+loan
+investment offer

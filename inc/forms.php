@@ -65,7 +65,8 @@ function form_hidden_fields(string $form, string $sourcePage): string
     $h .= '<div class="hp" aria-hidden="true"><label for="website-' . e($form) . '">Leave this field empty</label>'
         . '<input type="text" id="website-' . e($form) . '" name="website" value="" tabindex="-1" autocomplete="off"></div>';
     if (turnstile_enabled()) {
-        $h .= '<div class="cf-turnstile" data-sitekey="' . e(cfg('TURNSTILE_SITE_KEY')) . '"></div>';
+        $h .= '<div class="cf-turnstile" data-sitekey="' . e(cfg('TURNSTILE_SITE_KEY')) . '" data-action="' . e($form) . '" data-theme="light"></div>'
+            . '<noscript><p class="small">This form needs JavaScript for a spam check. You can also email <a href="mailto:' . PUBLIC_EMAIL . '">' . PUBLIC_EMAIL . '</a>.</p></noscript>';
     }
     return $h;
 }
@@ -115,17 +116,24 @@ function turnstile_enabled(): bool
 
 function turnstile_verify(string $token): bool
 {
-    if ($token === '' || !function_exists('curl_init')) {
+    if ($token === '') {
+        return false;
+    }
+    if (!function_exists('curl_init')) {
+        error_log('[lodgingeo] Turnstile: curl extension missing; rejecting');
         return false;
     }
     $ch = curl_init('https://challenges.cloudflare.com/turnstile/v0/siteverify');
     curl_setopt_array($ch, [
         CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => http_build_query(['secret' => cfg('TURNSTILE_SECRET'), 'response' => $token, 'remoteip' => client_ip()]),
+        CURLOPT_POSTFIELDS     => http_build_query(['secret' => (string) cfg('TURNSTILE_SECRET'), 'response' => $token, 'remoteip' => client_ip()]),
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_TIMEOUT        => 8,
     ]);
     $res = curl_exec($ch);
+    if ($res === false) {
+        error_log('[lodgingeo] Turnstile: siteverify request failed: ' . curl_error($ch));
+    }
     curl_close($ch);
     $j = is_string($res) ? json_decode($res, true) : null;
     return is_array($j) && !empty($j['success']);
@@ -141,49 +149,137 @@ function post_str(string $key, int $max = 500): string
     return mb_substr($v, 0, $max);
 }
 
-/**
- * Anti-spam and CSRF checks common to all forms.
- * @return string|null an error message for the visitor, or null when the request passes
- */
-function check_form_protection(string $form): ?string
-{
-    $generic = 'Your form could not be sent. Please wait a moment and submit it again.';
+const TURNSTILE_FAIL_MESSAGE = 'Please try again, or email maher@lodgingeo.com.';
 
-    // Same-origin check.
+/**
+ * Turnstile gate, run before anything is saved or emailed. Fails closed.
+ * Without keys in the server config the forms keep working on the other checks and a warning is logged.
+ */
+function turnstile_gate(): bool
+{
+    if (!turnstile_enabled()) {
+        error_log('[lodgingeo] warning: Turnstile keys missing in lodgingeo-config.php; forms rely on the other checks only');
+        return true;
+    }
+    return turnstile_verify(post_str('cf-turnstile-response', 4096));
+}
+
+/**
+ * Hard bot signals. These submissions are saved as spam, get no email and see the normal success page.
+ * @return string|null spam reason, or null when the request passes
+ */
+function hard_failure_reason(string $form): ?string
+{
     $host = $_SERVER['HTTP_HOST'] ?? '';
     foreach (['HTTP_ORIGIN', 'HTTP_REFERER'] as $h) {
         if (!empty($_SERVER[$h])) {
             if (parse_url((string) $_SERVER[$h], PHP_URL_HOST) !== parse_url('//' . $host, PHP_URL_HOST)) {
-                return $generic;
+                return 'cross_origin';
             }
             break;
         }
     }
-    // Honeypot.
     if (post_str('website') !== '') {
-        return $generic;
+        return 'honeypot';
     }
-    // Signed timestamp.
     $ts = post_str('ts', 100);
     if (!preg_match('/^(\d{9,11})\.([a-f0-9]{32})$/', $ts, $m)
         || !hash_equals(substr(hash_hmac('sha256', 'ts|' . $m[1], app_secret()), 0, 32), $m[2])) {
-        return $generic;
+        return 'bad_timestamp';
     }
     $age = time() - (int) $m[1];
     if ($age < (int) cfg('MIN_SUBMIT_SECONDS', 3)) {
-        return 'That was very quick. Please check your details and submit the form again.';
+        return 'too_fast';
     }
     if ($age > 86400) {
-        return 'This form has expired. Please submit it again.';
+        return 'expired_form';
     }
-    // CSRF token bound to the render.
     if (!hash_equals(form_csrf($ts, $form), post_str('csrf', 100))) {
-        return $generic;
-    }
-    if (turnstile_enabled() && !turnstile_verify(post_str('cf-turnstile-response', 4096))) {
-        return 'Please complete the verification and submit again.';
+        return 'bad_csrf';
     }
     return null;
+}
+
+/** Rate limits across all forms combined. @return string|null spam reason */
+function rate_limit_reason(string $email): ?string
+{
+    if (rate_count('ip', ip_hash(), 3600) >= (int) cfg('RATE_LIMIT_IP_HOUR', 5)) {
+        return 'rate_limit_ip';
+    }
+    if ($email !== '' && rate_count('email', email_key($email), 86400) >= (int) cfg('RATE_LIMIT_EMAIL_DAY', 3)) {
+        return 'rate_limit_email';
+    }
+    return null;
+}
+
+function spam_terms(): array
+{
+    static $terms = null;
+    if ($terms === null) {
+        $terms = [];
+        $file = ROOT . '/data/spam_terms.txt';
+        foreach (is_file($file) ? (file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []) : [] as $line) {
+            $line = trim($line);
+            if ($line !== '' && $line[0] !== '#') {
+                $terms[] = $line;
+            }
+        }
+    }
+    return $terms;
+}
+
+function count_links(string $s): int
+{
+    return (int) preg_match_all('~(?:https?://|www\.)\S+~i', $s);
+}
+
+function has_bare_domain(string $s): bool
+{
+    return (bool) preg_match('~\b[a-z0-9][a-z0-9-]*\.(?:com|net|org|info|biz|io|co|ru|cn|xyz|top|site|online|shop|store|link|click|pro|us|uk|in)\b~i', $s);
+}
+
+/**
+ * Content flags, checked after Turnstile and the hard checks pass.
+ * Flagged submissions are saved as spam, get no auto-reply, and still reach the owner tagged [Possible spam].
+ */
+function content_flag_reason(array $f): ?string
+{
+    if (count_links($f['message'] ?? '') >= 2) {
+        return 'links_in_message';
+    }
+    if (count_links($f['name'] ?? '') > 0 || has_bare_domain($f['name'] ?? '')) {
+        return 'link_in_name';
+    }
+    if (count_links($f['company'] ?? '') > 0) {
+        return 'link_in_company';
+    }
+    $text = implode("\n", array_map('strval', $f));
+    foreach (spam_terms() as $term) {
+        if (preg_match('/(?<![\p{L}\p{N}])' . preg_quote($term, '/') . '(?:s|es)?(?![\p{L}\p{N}])/iu', $text)) {
+            return 'term:' . strtolower($term);
+        }
+    }
+    return null;
+}
+
+/** At most one acknowledgement or sample email per address per 24 hours. */
+function send_visitor_mail_once(string $to, string $subject, string $text): bool
+{
+    $key = email_key($to);
+    if (rate_count('mail', $key, 86400) > 0) {
+        return false;
+    }
+    rate_record('mail', $key);
+    return send_mail($to, $subject, $text, text_to_html($text));
+}
+
+/** Record a saved submission against the combined per-IP and per-email limits. */
+function record_submission(string $email): void
+{
+    rate_record('ip', ip_hash());
+    if ($email !== '') {
+        rate_record('email', email_key($email));
+    }
 }
 
 function rate_count(string $kind, string $key, int $seconds): int
@@ -214,18 +310,6 @@ function purge_old_records(): void
 function email_key(string $email): string
 {
     return hash_hmac('sha256', strtolower($email), (string) cfg('IP_SALT', 'unset'));
-}
-
-/** @return string|null error for the visitor */
-function check_rate_limits(string $email): ?string
-{
-    if (rate_count('ip', ip_hash(), 3600) >= (int) cfg('RATE_LIMIT_IP_HOUR', 5)) {
-        return 'Too many requests from your connection. Please try again in an hour, or email ' . PUBLIC_EMAIL . '.';
-    }
-    if ($email !== '' && rate_count('email', email_key($email), 86400) >= (int) cfg('RATE_LIMIT_EMAIL_DAY', 3)) {
-        return 'We have already received several requests for this email address today. Please check your inbox, or email ' . PUBLIC_EMAIL . '.';
-    }
-    return null;
 }
 
 function disposable_domains(): array
@@ -329,69 +413,93 @@ function handle_sample_request(): void
         'opt_in'    => isset($_POST['opt_in']) ? 1 : 0,
     ];
     $attr = attribution_from_post();
-    $errors = [];
-    $general = check_form_protection('sample');
-    if ($general === null) {
+    $page = sample_form_page($attr['source_page']);
+
+    // 1. Turnstile: may be a real person, so ask again and save nothing.
+    if (!turnstile_gate()) {
+        $GLOBALS['FORM_STATE']['sample'] = ['form' => 'sample', 'errors' => [], 'values' => $v, 'general' => TURNSTILE_FAIL_MESSAGE];
+        render_route($page, 400);
+        exit;
+    }
+    // 2. Hard bot signals, then 3. field validation, then the combined rate limits.
+    $reason = hard_failure_reason('sample');
+    if ($reason === null) {
+        $errors = [];
         if ($e = validate_name($v['name'])) {
             $errors['name'] = $e;
         }
         if ($e = validate_email($v['email'])) {
             $errors['email'] = $e;
         }
-        if (!$errors) {
-            $general = check_rate_limits($v['email']);
+        if ($errors) {
+            $GLOBALS['FORM_STATE']['sample'] = ['form' => 'sample', 'errors' => $errors, 'values' => $v, 'general' => 'Please correct the fields marked below.'];
+            render_route($page, 422);
+            exit;
         }
+        $reason = rate_limit_reason($v['email']);
     }
-    if ($general !== null || $errors) {
-        $GLOBALS['FORM_STATE']['sample'] = ['form' => 'sample', 'errors' => $errors, 'values' => $v, 'general' => $general ?? 'Please correct the fields marked below.'];
-        $source = sample_form_page($attr['source_page']);
-        render_route($source, $general !== null && !$errors ? 400 : 422);
-        exit;
+    if ($reason !== null) {
+        $token = insert_lead($v, $attr, $reason);
+        record_submission($v['email']);
+        redirect('/hotel-database-sample/thank-you/?t=' . $token, 303);
     }
 
+    // 4. Content flags.
+    $flag = content_flag_reason(['name' => $v['name'], 'company' => $v['company'], 'countries' => $v['countries']]);
     $domain = substr(strrchr($v['email'], '@') ?: '', 1);
-    $isFree = in_array($domain, FREE_EMAIL_DOMAINS, true) ? 1 : 0;
-    $pdo = db();
+    $isFree = in_array($domain, FREE_EMAIL_DOMAINS, true);
 
     // Reuse a still-valid token for the same email within 7 days.
-    $stmt = $pdo->prepare('SELECT id, token FROM leads WHERE email = ? AND token_expires_at > ? AND download_count < 5 ORDER BY id DESC LIMIT 1');
-    $stmt->execute([$v['email'], now_utc()]);
-    $existing = $stmt->fetch();
-    $repeat = (bool) $existing;
-    if ($existing) {
-        $token = $existing['token'];
-    } else {
-        $token = new_token();
-        $pdo->prepare('INSERT INTO leads (created_at, name, email, email_domain, is_free_email, company, countries, marketing_opt_in,
-                source_page, landing_page, referrer, utm_source, utm_medium, utm_campaign, utm_term, ip_hash, user_agent, token, token_expires_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-            ->execute([
-                now_utc(), $v['name'], $v['email'], $domain, $isFree, $v['company'] ?: null, $v['countries'] ?: null, $v['opt_in'],
-                $attr['source_page'] ?: null, $attr['landing_page'] ?: null, $attr['referrer'] ?: null,
-                $attr['utm_source'] ?: null, $attr['utm_medium'] ?: null, $attr['utm_campaign'] ?: null, $attr['utm_term'] ?: null,
-                ip_hash(), mb_substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 500), $token, gmdate('Y-m-d H:i:s', time() + 7 * 86400),
-            ]);
+    $existing = null;
+    if ($flag === null) {
+        $stmt = db()->prepare('SELECT id, token FROM leads WHERE email = ? AND is_spam = 0 AND token_expires_at > ? AND download_count < 5 ORDER BY id DESC LIMIT 1');
+        $stmt->execute([$v['email'], now_utc()]);
+        $existing = $stmt->fetch() ?: null;
     }
-    rate_record('ip', ip_hash());
-    rate_record('email', email_key($v['email']));
+    $repeat = $existing !== null;
+    $token = $existing['token'] ?? insert_lead($v, $attr, $flag);
+    record_submission($v['email']);
 
     $ready = sample_available();
     $link  = abs_url('/download/' . $token . '/');
-    send_mail($v['email'], 'Your Lodgingeo hotel data sample', sample_visitor_email($v['name'], $ready ? $link : null),
-        text_to_html(sample_visitor_email($v['name'], $ready ? $link : null)));
+    if ($flag === null) {
+        send_visitor_mail_once($v['email'], 'Your Lodgingeo hotel data sample', sample_visitor_email($v['name'], $ready ? $link : null));
+    }
 
     $tags = ($ready ? '' : ' [send sample manually]') . ($repeat ? ' [repeat request]' : '');
     $who  = $v['company'] !== '' ? $v['company'] : $domain;
-    $body = "New sample request" . ($ready ? '' : " (no sample file on the server: send it manually)") . "\n\n"
+    $body = ($flag !== null ? "POSSIBLE SPAM ({$flag}): saved with is_spam = 1, no email was sent to the visitor.\n\n" : '')
+        . "New sample request" . ($ready ? '' : " (no sample file on the server: send it manually)") . "\n\n"
         . "Name: {$v['name']}\nEmail: {$v['email']}\nFree-mail address: " . ($isFree ? 'yes' : 'no') . "\n"
         . "Company: {$v['company']}\nCountries: {$v['countries']}\nMonthly release emails: " . ($v['opt_in'] ? 'yes' : 'no') . "\n"
         . "Repeat request (token reused): " . ($repeat ? 'yes' : 'no') . "\n\n"
         . "Source page: {$attr['source_page']}\nLanding page: {$attr['landing_page']}\nReferrer: {$attr['referrer']}\n"
         . "utm_source: {$attr['utm_source']}\nutm_medium: {$attr['utm_medium']}\nutm_campaign: {$attr['utm_campaign']}\nutm_term: {$attr['utm_term']}\n\n"
-        . "Download link: $link\n";
-    send_mail((string) cfg('OWNER_NOTIFY_EMAIL', PUBLIC_EMAIL), "[Lodgingeo] Sample: {$v['name']} · {$who}" . $tags, $body, null, $v['email'], $v['name']);
+        . ($flag === null ? "Download link: $link\n" : '');
+    $prefix = $flag !== null ? '[Lodgingeo][Possible spam]' : '[Lodgingeo]';
+    send_mail((string) cfg('OWNER_NOTIFY_EMAIL', PUBLIC_EMAIL), "$prefix Sample: {$v['name']} · {$who}" . $tags, $body, null, $v['email'], $v['name']);
 
     redirect('/hotel-database-sample/thank-you/?t=' . $token, 303);
+}
+
+/** Save a sample request; $spamReason marks it as spam. @return string the row's token */
+function insert_lead(array $v, array $attr, ?string $spamReason): string
+{
+    $domain = substr(strrchr($v['email'], '@') ?: '', 1);
+    $token = new_token();
+    db()->prepare('INSERT INTO leads (created_at, name, email, email_domain, is_free_email, company, countries, marketing_opt_in,
+            source_page, landing_page, referrer, utm_source, utm_medium, utm_campaign, utm_term, ip_hash, user_agent, token, token_expires_at,
+            is_spam, spam_reason)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        ->execute([
+            now_utc(), $v['name'], $v['email'], mb_substr($domain, 0, 253), in_array($domain, FREE_EMAIL_DOMAINS, true) ? 1 : 0,
+            $v['company'] ?: null, $v['countries'] ?: null, $v['opt_in'],
+            mb_substr($attr['source_page'], 0, 300) ?: null, $attr['landing_page'] ?: null, $attr['referrer'] ?: null,
+            $attr['utm_source'] ?: null, $attr['utm_medium'] ?: null, $attr['utm_campaign'] ?: null, $attr['utm_term'] ?: null,
+            ip_hash(), mb_substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 500), $token, gmdate('Y-m-d H:i:s', time() + 7 * 86400),
+            $spamReason !== null ? 1 : 0, $spamReason,
+        ]);
+    return $token;
 }
 
 function sample_visitor_email(string $name, ?string $link): string
@@ -439,9 +547,20 @@ function handle_contact_submit(): void
         'data'      => array_values(array_intersect(array_keys(DATA_NEEDED_OPTIONS), is_array($_POST['data'] ?? null) ? $_POST['data'] : [])),
     ];
     $attr = attribution_from_post();
-    $errors = [];
-    $general = check_form_protection('contact-' . $form);
-    if ($general === null) {
+    $source = $form === 'short' ? '/' : '/contact/';
+    $done = $source . '?sent=1#' . ($form === 'short' ? 'contact' : 'contact-form');
+    $key = 'contact-' . $form;
+
+    // 1. Turnstile: may be a real person, so ask again and save nothing.
+    if (!turnstile_gate()) {
+        $GLOBALS['FORM_STATE'][$key] = ['form' => $key, 'errors' => [], 'values' => $v, 'general' => TURNSTILE_FAIL_MESSAGE];
+        render_route($source, 400);
+        exit;
+    }
+    // 2. Hard bot signals, then 3. field validation, then the combined rate limits.
+    $reason = hard_failure_reason($key);
+    if ($reason === null) {
+        $errors = [];
         if ($e = validate_name($v['name'])) {
             $errors['name'] = $e;
         }
@@ -451,46 +570,63 @@ function handle_contact_submit(): void
         if (mb_strlen($v['message']) < 2) {
             $errors['message'] = 'Enter a message.';
         }
-        if (!$errors) {
-            $general = check_rate_limits($v['email']);
+        if ($errors) {
+            $GLOBALS['FORM_STATE'][$key] = ['form' => $key, 'errors' => $errors, 'values' => $v, 'general' => 'Please correct the fields marked below.'];
+            render_route($source, 422);
+            exit;
         }
+        $reason = rate_limit_reason($v['email']);
     }
-    $source = $form === 'short' ? '/' : '/contact/';
-    if ($general !== null || $errors) {
-        $GLOBALS['FORM_STATE']['contact-' . $form] = ['form' => 'contact-' . $form, 'errors' => $errors, 'values' => $v, 'general' => $general ?? 'Please correct the fields marked below.'];
-        render_route($source, $general !== null && !$errors ? 400 : 422);
-        exit;
+    if ($reason !== null) {
+        insert_message($form, $v, $attr, $reason);
+        record_submission($v['email']);
+        redirect($done, 303);
     }
+
+    // 4. Content flags.
+    $flag = content_flag_reason(['name' => $v['name'], 'company' => $v['company'], 'countries' => $v['countries'], 'message' => $v['message']]);
+    insert_message($form, $v, $attr, $flag);
+    record_submission($v['email']);
 
     $dataLabels = array_map(fn($k) => DATA_NEEDED_OPTIONS[$k], $v['data']);
-    db()->prepare('INSERT INTO messages (created_at, form, name, email, company, countries, data_needed, format, frequency, message,
-            source_page, landing_page, referrer, utm_source, utm_medium, utm_campaign, utm_term, ip_hash, user_agent)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        ->execute([
-            now_utc(), $form, $v['name'], $v['email'], $v['company'] ?: null, $v['countries'] ?: null,
-            $dataLabels ? implode(', ', $dataLabels) : null, $v['format'] ?: null, $v['frequency'] ?: null, $v['message'],
-            $attr['source_page'] ?: null, $attr['landing_page'] ?: null, $attr['referrer'] ?: null,
-            $attr['utm_source'] ?: null, $attr['utm_medium'] ?: null, $attr['utm_campaign'] ?: null, $attr['utm_term'] ?: null,
-            ip_hash(), mb_substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 500),
-        ]);
-    rate_record('ip', ip_hash());
-    rate_record('email', email_key($v['email']));
-
     $domain = substr(strrchr($v['email'], '@') ?: '', 1);
     $isFree = in_array($domain, FREE_EMAIL_DOMAINS, true);
-    $details = "Name: {$v['name']}\nEmail: {$v['email']}\nCompany: {$v['company']}\nCountries: {$v['countries']}\n"
+    $owner = ($flag !== null ? "POSSIBLE SPAM ({$flag}): saved with is_spam = 1, no auto-reply was sent.\n\n" : '')
+        . "New message from the " . ($form === 'short' ? 'home page' : 'contact page') . " form\n\n"
+        . "Name: {$v['name']}\nEmail: {$v['email']}\nCompany: {$v['company']}\nCountries: {$v['countries']}\n"
         . "Data needed: " . implode(', ', $dataLabels) . "\nFormat: " . (FORMAT_OPTIONS[$v['format']] ?? '') . "\n"
-        . "One-off or monthly: " . (FREQUENCY_OPTIONS[$v['frequency']] ?? '') . "\n\nMessage:\n{$v['message']}\n";
-    $owner = "New message from the " . ($form === 'short' ? 'home page' : 'contact page') . " form\n\n" . $details
+        . "One-off or monthly: " . (FREQUENCY_OPTIONS[$v['frequency']] ?? '') . "\n\nMessage:\n{$v['message']}\n"
         . "\nFree-mail address: " . ($isFree ? 'yes' : 'no') . "\nSource page: {$attr['source_page']}\nLanding page: {$attr['landing_page']}\n"
         . "Referrer: {$attr['referrer']}\nutm_source: {$attr['utm_source']}\nutm_medium: {$attr['utm_medium']}\n"
         . "utm_campaign: {$attr['utm_campaign']}\nutm_term: {$attr['utm_term']}\n";
     $who = $v['company'] !== '' ? $v['company'] : $domain;
-    send_mail((string) cfg('OWNER_NOTIFY_EMAIL', PUBLIC_EMAIL), "[Lodgingeo] Contact: {$v['name']} · {$who}", $owner, null, $v['email'], $v['name']);
+    $prefix = $flag !== null ? '[Lodgingeo][Possible spam]' : '[Lodgingeo]';
+    send_mail((string) cfg('OWNER_NOTIFY_EMAIL', PUBLIC_EMAIL), "$prefix Contact: {$v['name']} · {$who}", $owner, null, $v['email'], $v['name']);
 
-    $ack = "Hello {$v['name']},\n\nThank you for writing to Lodgingeo. " . REPLY_PROMISE . "\n\nA copy of your message:\n\n" . $details
-        . "\n" . SIGNATURE_NAME . "\n" . CANONICAL_URL . "/\n";
-    send_mail($v['email'], 'We received your message · Lodgingeo', $ack, text_to_html($ack));
+    // The acknowledgement repeats nothing the visitor typed except their name.
+    if ($flag === null) {
+        send_visitor_mail_once($v['email'], 'We received your message · Lodgingeo', contact_ack_email($v['name']));
+    }
+    redirect($done, 303);
+}
 
-    redirect($source . '?sent=1#' . ($form === 'short' ? 'contact' : 'contact-form'), 303);
+function contact_ack_email(string $name): string
+{
+    return "Hello $name,\n\nWe got your message and will reply within 24 hours.\n\n" . SIGNATURE_NAME . "\n" . CANONICAL_URL . "/\n";
+}
+
+/** Save a contact message; $spamReason marks it as spam. */
+function insert_message(string $form, array $v, array $attr, ?string $spamReason): void
+{
+    $dataLabels = array_map(fn($k) => DATA_NEEDED_OPTIONS[$k], $v['data']);
+    db()->prepare('INSERT INTO messages (created_at, form, name, email, company, countries, data_needed, format, frequency, message,
+            source_page, landing_page, referrer, utm_source, utm_medium, utm_campaign, utm_term, ip_hash, user_agent, is_spam, spam_reason)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        ->execute([
+            now_utc(), $form, $v['name'], $v['email'], $v['company'] ?: null, $v['countries'] ?: null,
+            $dataLabels ? implode(', ', $dataLabels) : null, $v['format'] ?: null, $v['frequency'] ?: null, $v['message'],
+            mb_substr($attr['source_page'], 0, 300) ?: null, $attr['landing_page'] ?: null, $attr['referrer'] ?: null,
+            $attr['utm_source'] ?: null, $attr['utm_medium'] ?: null, $attr['utm_campaign'] ?: null, $attr['utm_term'] ?: null,
+            ip_hash(), mb_substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 500), $spamReason !== null ? 1 : 0, $spamReason,
+        ]);
 }

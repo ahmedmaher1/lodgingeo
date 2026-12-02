@@ -36,7 +36,10 @@ Secrets live only on the server in `lodgingeo-config.php`, one level above `publ
     'OWNER_NOTIFY_EMAIL' => '…', 'WHATSAPP_NUMBER' => '…',
     'IP_SALT' => '…', 'APP_SECRET' => '…',
     'HSTS' => true, 'ERROR_LOG' => '/home/…/lodgingeo-error.log',
-    'TURNSTILE_SITE_KEY' => '', 'TURNSTILE_SECRET' => '', 'GA4_ID' => '',
+    'TURNSTILE_SITE_KEY' => '…', 'TURNSTILE_SECRET' => '…',   // Cloudflare Turnstile (Managed); empty = forms rely on the other checks
+    'CLIENT_IP_HEADER' => '',              // optional: header carrying the visitor IP behind a CDN, e.g. 'X-Forwarded-For'
+    'RATE_LIMIT_IP_HOUR' => 5, 'RATE_LIMIT_EMAIL_DAY' => 3,
+    'GA4_ID' => '',
 ];
 ```
 
@@ -73,6 +76,14 @@ To look up or erase a person's form submissions (GDPR requests, test cleanup), u
 
 ```json
 {"lookup": ["name@example.com"], "erase": ["name@example.com"], "error_log_tail": 50}
+{"spam_summary": true}
+{"export": true}
 ```
+
+`spam_summary` returns aggregates only (counts by form and day, link and keyword statistics, repeated IP-hash prefixes, email domains, user agents, timing), never message text or addresses.
+
+## Spam handling
+
+Every form runs Turnstile → hard checks → validation → combined rate limit → content flags (`data/spam_terms.txt`). Hard failures and flagged submissions are stored with `is_spam = 1` and a `spam_reason`. Flagged ones still reach the owner as `[Lodgingeo][Possible spam] …`; visitors of either kind get no email.
 
 The next request runs it once and deletes it; the result is written to `storage/maintenance-report.json` (denied over HTTP). `{"clear_report": true}` removes the report.
