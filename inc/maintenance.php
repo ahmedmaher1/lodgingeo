@@ -10,6 +10,8 @@
  *   {"export": true}                         full backup of leads and messages into the report
  *   {"import": {"leads": [...], "messages": [...]}}   restore rows from an export (ids are reassigned)
  *   {"spam_summary": true}                   aggregate spam analysis: no message text, no email addresses
+ *   {"reclassify": true}                     mark stored rows that the current content rules flag (is_spam/spam_reason only)
+ *   {"ip_check": true}                       compare REMOTE_ADDR with the proxy headers on this (the owner's) request
  */
 declare(strict_types=1);
 
@@ -73,6 +75,18 @@ function run_maintenance(): void
             $report['imported'][$table] = $count;
         }
     }
+    if (!empty($job['reclassify'])) {
+        $report['reclassified'] = reclassify_spam($pdo);
+    }
+    if (!empty($job['ip_check'])) {
+        $xff = trim(explode(',', (string) ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''))[0]);
+        $report['ip_check'] = [
+            'remote_addr' => (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
+            'x_real_ip' => (string) ($_SERVER['HTTP_X_REAL_IP'] ?? ''),
+            'x_forwarded_for_first' => $xff,
+            'client_ip_used' => client_ip(),
+        ];
+    }
     if (!empty($job['spam_summary'])) {
         $report['spam_summary'] = spam_summary($pdo);
     }
@@ -109,7 +123,7 @@ function spam_summary(PDO $pdo): array
         'here', 'hello', 'thank', 'thanks', 'please', 'regards', 'need', 'want', 'data', 'hotel', 'hotels']);
     foreach (['leads' => 'source_page', 'messages' => 'form'] as $table => $formCol) {
         $rows = $pdo->query("SELECT * FROM $table ORDER BY created_at")->fetchAll();
-        $t = ['total' => count($rows), 'already_marked_spam' => 0, 'by_form' => [], 'by_day' => [], 'by_hour_utc' => [],
+        $t = ['total' => count($rows), 'distinct_ip_hashes' => count(array_unique(array_column($rows, 'ip_hash'))), 'already_marked_spam' => 0, 'by_form' => [], 'by_day' => [], 'by_hour_utc' => [],
               'links' => ['rows_with_link_in_text' => 0, 'rows_with_2plus_links' => 0, 'rows_with_link_in_name' => 0, 'link_tlds' => []],
               'would_flag_now' => [], 'top_ip_hash_prefixes' => [], 'top_email_domains' => [], 'free_email_rows' => 0,
               'top_user_agents' => [], 'gaps_under_60s_same_ip' => 0, 'empty_referrer_and_landing' => 0, 'top_words' => []];
@@ -168,6 +182,27 @@ function spam_summary(PDO $pdo): array
         ksort($t['by_day']);
         ksort($t['by_hour_utc']);
         $out[$table] = $t;
+    }
+    return $out;
+}
+
+/** Apply the current content rules to stored rows not yet marked; returns counts per reason. Deletes nothing. */
+function reclassify_spam(PDO $pdo): array
+{
+    $out = [];
+    foreach (['leads', 'messages'] as $table) {
+        $rows = $pdo->query("SELECT id, name, company, countries" . ($table === 'messages' ? ', message' : '') . " FROM $table WHERE is_spam = 0")->fetchAll();
+        $upd = $pdo->prepare("UPDATE $table SET is_spam = 1, spam_reason = ? WHERE id = ?");
+        $counts = [];
+        foreach ($rows as $r) {
+            $flag = content_flag_reason(['name' => (string) $r['name'], 'company' => (string) ($r['company'] ?? ''),
+                'countries' => (string) ($r['countries'] ?? ''), 'message' => (string) ($r['message'] ?? '')]);
+            if ($flag !== null) {
+                $upd->execute([$flag, $r['id']]);
+                $counts[$flag] = ($counts[$flag] ?? 0) + 1;
+            }
+        }
+        $out[$table] = $counts;
     }
     return $out;
 }

@@ -69,7 +69,15 @@ First run scored Accessibility 96 (`link-in-text-block`); fixed as noted above.
   - Turnstile support existed but was never active (no keys), and the CSP lacked `connect-src` for it.
   - Hard failures showed an error page, telling bots which check they hit.
   - Behind the Hostinger CDN, `REMOTE_ADDR` may be a CDN address (to be confirmed with `spam_summary`'s `proxy_headers_seen`); `CLIENT_IP_HEADER` can now name the header that carries the visitor IP.
-- **Stored data:** the analysis of the stored leads and messages (which form, links, keywords, repeated IP hashes, timing) needs the Hostinger connector, whose sign-in has expired. A PII-free `{"spam_summary": true}` maintenance job was added to produce it; findings will be added here.
+- **Stored data** (from the PII-free `spam_summary` job, run 2026-12-02 15:45 UTC; aggregates only):
+  - **Where:** almost all of it is the sample form on the home page. `leads` had 9,107 rows, 9,099 from `/`, 8 from `/hotel-database-sample/`. Contact `messages` had only 4 rows (2 short, 2 full).
+  - **When:** it started on 2026-11-30 (1,820 that day), then 4,273 on 12-01 and 3,008 on 12-02 before the fix. It ran steadily around the clock (about 315–550 per UTC hour), a bot pattern rather than people.
+  - **What they have in common:** 9,096 of 9,107 leads have a link or domain in the **name** field and no links elsewhere. 9,096 also have an empty referrer and landing page, so the page's JavaScript never ran (direct POSTs). 8,984 use free-mail addresses (7,547 gmail.com, then yahoo.com, hotmail.com, icloud.com, outlook.com).
+  - **Interpretation:** the abuse targeted *other people*, not only the owner. The bot put a spam link in the name and a victim's address in the email field, so the site's "Hello {name}" sample email delivered the link to the victim through our Google SMTP account. Every attempt also produced an owner notification.
+  - **Senders:** the user agents are desktop Chrome strings across Windows versions. The top 10 IP-hash prefixes hold 167–195 rows each, and only 4 rows came within 60 seconds of the same hash. That is spread wide and stays under a 5-per-hour per-IP limit, so rate limiting alone could not have stopped it.
+  - **Proxy headers:** requests reach PHP with `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Real-IP` (Hostinger CDN); see the `ip_check` result below.
+  - **Contact messages:** 4 low-volume rows from .ru and unrelated domains, 1 with a link in the name and 2 with a single link (.org, .site). None had 2+ links.
+- **Turnstile keys installed** 2026-12-02 ~15:50 UTC through the server config (never in Git). The widget is live on all three forms, the CSP is updated, and a POST without a token is refused (`tests/live_check.php`: 130 passed).
 
 ### What changed
 - Pipeline for every form: Turnstile → hard checks → field validation → combined rate limit → content flags.
