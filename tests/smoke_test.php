@@ -14,12 +14,19 @@ $tmp  = sys_get_temp_dir() . '/lodgingeo-smoke-' . getmypid();
 $fakeWa = '19995550123';
 $sampleName = 'lodgingeo-hotel-data-sample-2026-10.xlsx';
 
-file_put_contents("$tmp/config.php", '<?php return ' . var_export([
-    'ENV' => 'testing', 'DB_DSN' => "sqlite:$tmp/test.sqlite", 'MAIL_TRANSPORT' => 'log', 'MAIL_LOG' => "$tmp/mail.log",
-    'ERROR_LOG' => "$tmp/error.log", 'OWNER_NOTIFY_EMAIL' => 'owner@example.com', 'IP_SALT' => 'test-salt', 'APP_SECRET' => 'test-secret',
-    'WHATSAPP_NUMBER' => $fakeWa, 'CHECK_DNS' => false, 'SAMPLE_DIR' => "$tmp/samples", 'RATE_LIMIT_IP_HOUR' => 50,
-    'MIN_SUBMIT_SECONDS' => 3, 'MAINTENANCE_JOB' => "$tmp/job.json", 'MAINTENANCE_REPORT' => "$tmp/report.json",
-], true) . ';');
+/** Write the test server config; the server re-reads it on every request. */
+function write_config(array $over = []): void
+{
+    global $tmp, $fakeWa;
+    file_put_contents("$tmp/config.php", '<?php return ' . var_export($over + [
+        'ENV' => 'testing', 'DB_DSN' => "sqlite:$tmp/test.sqlite", 'MAIL_TRANSPORT' => 'log', 'MAIL_LOG' => "$tmp/mail.log",
+        'ERROR_LOG' => "$tmp/error.log", 'OWNER_NOTIFY_EMAIL' => 'owner@example.com', 'IP_SALT' => 'test-salt', 'APP_SECRET' => 'test-secret',
+        'WHATSAPP_NUMBER' => $fakeWa, 'CHECK_DNS' => false, 'SAMPLE_DIR' => "$tmp/samples", 'RATE_LIMIT_IP_HOUR' => 50,
+        'MIN_SUBMIT_SECONDS' => 3, 'MAINTENANCE_JOB' => "$tmp/job.json", 'MAINTENANCE_REPORT' => "$tmp/report.json",
+    ], true) . ';');
+    clearstatcache();
+}
+write_config();
 
 $fails = 0;
 $passes = 0;
@@ -93,13 +100,65 @@ function count_rows(string $table): int
     }
 }
 
+function count_where(string $table, string $where): int
+{
+    try {
+        return (int) pdo()->query("SELECT COUNT(*) FROM $table WHERE $where")->fetchColumn();
+    } catch (PDOException) {
+        return 0;
+    }
+}
+
+/** Every email the test server sent (MAIL_TRANSPORT=log). */
+function mails(): array
+{
+    global $tmp;
+    $out = [];
+    foreach (is_file("$tmp/mail.log") ? (file("$tmp/mail.log", FILE_IGNORE_NEW_LINES) ?: []) : [] as $line) {
+        if ($j = json_decode($line, true)) {
+            $out[] = $j;
+        }
+    }
+    return $out;
+}
+
+function mails_to(string $addr): array
+{
+    return array_values(array_filter(mails(), fn($m) => $m['to'] === $addr));
+}
+
+function lead_row(string $email): array
+{
+    return pdo()->query('SELECT * FROM leads WHERE email = ' . pdo()->quote($email) . ' ORDER BY id DESC LIMIT 1')->fetch(PDO::FETCH_ASSOC) ?: [];
+}
+
+function message_row(string $email): array
+{
+    return pdo()->query('SELECT * FROM messages WHERE email = ' . pdo()->quote($email) . ' ORDER BY id DESC LIMIT 1')->fetch(PDO::FETCH_ASSOC) ?: [];
+}
+
+/** The value of one CSP directive. */
+function csp_directive(string $csp, string $name): string
+{
+    foreach (explode(';', $csp) as $d) {
+        $d = trim($d);
+        if (str_starts_with($d, $name . ' ')) {
+            return $d;
+        }
+    }
+    return '';
+}
+
 // ---------------------------------------------------------------- start server
 $env = array_merge(getenv(), ['LODGINGEO_CONFIG' => "$tmp/config.php"]);
-$proc = proc_open([PHP_BINARY, '-S', "127.0.0.1:$port", 'index.php'], [1 => ['file', "$tmp/server.log", 'a'], 2 => ['file', "$tmp/server.log", 'a']], $pipes, $root, $env);
+$proc = proc_open([PHP_BINARY, '-d', 'opcache.enable=0', '-d', 'opcache.enable_cli=0', '-S', "127.0.0.1:$port", 'index.php'], [1 => ['file', "$tmp/server.log", 'a'], 2 => ['file', "$tmp/server.log", 'a']], $pipes, $root, $env);
 register_shutdown_function(function () use ($proc, $tmp) {
     proc_terminate($proc);
     if (is_file("$tmp/error.log") && filesize("$tmp/error.log") > 0) {
-        echo "--- PHP error log ---\n" . file_get_contents("$tmp/error.log");
+        $lines = array_filter(file("$tmp/error.log", FILE_IGNORE_NEW_LINES) ?: [], fn($l) => !str_contains($l, 'Turnstile keys missing'));
+        if ($lines) {
+            echo "--- PHP error log ---\n" . implode("\n", $lines) . "\n";
+        }
     }
 });
 for ($i = 0; $i < 50; $i++) {
@@ -248,51 +307,74 @@ ok(str_contains($pages['/'], 'Polygon grade</th>') === $hasPreview, 'home previe
 ok(str_contains($pages['/data/hotel-prices-by-booking-site/'], 'class="chart"') === is_file($root . '/data/rates_example.json'), 'rates chart shown only when rates_example.json exists');
 ok(str_contains($pages['/data/hotel-contact-data/'], 'id="example"') === $hasPreview, 'contact example rows shown only when sample_preview.json exists');
 
-// ---------------------------------------------------------------- sample form
+// ---------------------------------------------------------------- sample form (no Turnstile keys: other checks only)
 [, , $html] = req('GET', '/hotel-database-sample/');
 $f = form_fields($html, 'sample-form');
 ok(isset($f['ts'], $f['csrf'], $f['source_page']), 'sample form has ts, csrf and source_page');
 $valid = fn(string $email) => $f + ['name' => 'Test Person', 'email' => $email, 'company' => 'Example Ltd', 'countries' => 'Spain', 'opt_in' => '1'];
+$thanks = '/hotel-database-sample/thank-you/?t=';
 
-[$st, , $body] = req('POST', '/sample-request/', $valid('fast@example.com'));
-ok(in_array($st, [400, 422], true) && str_contains($body, 'very quick'), 'too-fast submit is rejected');
-ok(count_rows('leads') === 0, 'too-fast submit creates no lead');
+// Hard failures: saved as spam, no email, normal success response.
+$sent = count(mails());
+[$st, $h] = req('POST', '/sample-request/', $valid('fast@example.com'));
+$fast = lead_row('fast@example.com');
+ok($st === 303 && str_starts_with($h['location'] ?? '', $thanks), 'too-fast submit gets the normal success redirect');
+ok(($fast['is_spam'] ?? null) == 1 && ($fast['spam_reason'] ?? '') === 'too_fast', 'too-fast submit is saved with is_spam = 1, spam_reason too_fast');
+[$st, , $body] = req('GET', $thanks . $fast['token']);
+ok($st === 200 && str_contains($body, "We're preparing the latest sample"), 'spam lead sees the normal pending thank-you page');
+[$st] = req('GET', '/download/' . $fast['token'] . '/');
+ok($st === 410, 'spam lead token never downloads the sample');
 sleep(3);
-[$st] = req('POST', '/sample-request/', ['website' => 'http://spam.example'] + $valid('hp@example.com'));
-ok($st === 400 && count_rows('leads') === 0, 'filled honeypot is rejected');
+[$st, $h] = req('POST', '/sample-request/', ['website' => 'http://spam.example'] + $valid('hp@example.com'));
+$hp = lead_row('hp@example.com');
+ok($st === 303 && ($hp['is_spam'] ?? null) == 1 && ($hp['spam_reason'] ?? '') === 'honeypot', 'filled honeypot is saved as spam with the normal success response');
 [$st, , $body] = req('POST', '/sample-request/', array_merge($valid(''), ['email' => '']));
 ok($st === 422 && str_contains($body, 'Enter your email address.') && str_contains($body, 'aria-describedby="err-sample-email"'), 'missing email is rejected with a linked field error');
-[$st] = req('POST', '/sample-request/', array_merge($valid('x@example.com'), ['csrf' => str_repeat('0', 64)]));
-ok($st === 400 && count_rows('leads') === 0, 'bad CSRF token is rejected');
+[$st] = req('POST', '/sample-request/', array_merge($valid('csrf@example.com'), ['csrf' => str_repeat('0', 64)]));
+ok($st === 303 && (lead_row('csrf@example.com')['spam_reason'] ?? '') === 'bad_csrf', 'bad CSRF token is saved as spam');
 [$st] = req('POST', '/sample-request/', $valid('x@mailinator.com'));
-ok($st === 422 && count_rows('leads') === 0, 'disposable email domain is rejected');
-[$st] = req('POST', '/sample-request/', $valid('x@example.com'), ['Origin: https://evil.example']);
-ok($st === 400 && count_rows('leads') === 0, 'cross-origin POST is rejected');
+ok($st === 422 && lead_row('x@mailinator.com') === [], 'disposable email domain is rejected and not saved');
+[$st] = req('POST', '/sample-request/', $valid('origin@example.com'), ['Origin: https://evil.example']);
+ok($st === 303 && (lead_row('origin@example.com')['spam_reason'] ?? '') === 'cross_origin', 'cross-origin POST is saved as spam');
+ok(count(mails()) === $sent, 'hard failures send no email at all');
+ok(str_contains((string) @file_get_contents("$tmp/error.log"), 'Turnstile keys missing'), 'missing Turnstile keys log a warning');
 
 // Phase A pending path: no workbook on disk.
 @unlink("$tmp/samples/$sampleName");
 [$st, $h] = req('POST', '/sample-request/', $valid('pending@example.com'));
-ok($st === 303 && str_starts_with($h['location'] ?? '', '/hotel-database-sample/thank-you/?t='), 'valid sample request redirects 303 to thank-you');
-$tok1 = substr($h['location'] ?? '', strlen('/hotel-database-sample/thank-you/?t='));
-ok(count_rows('leads') === 1 && preg_match('/^[a-f0-9]{64}$/', $tok1) === 1, 'valid sample request creates a lead and a token');
-[$st, $h, $body] = req('GET', '/hotel-database-sample/thank-you/?t=' . $tok1);
+ok($st === 303 && str_starts_with($h['location'] ?? '', $thanks), 'valid sample request redirects 303 to thank-you');
+$tok1 = substr($h['location'] ?? '', strlen($thanks));
+ok(count_where('leads', 'is_spam = 0') === 1 && preg_match('/^[a-f0-9]{64}$/', $tok1) === 1, 'valid sample request creates a lead and a token');
+[$st, $h, $body] = req('GET', $thanks . $tok1);
 ok($st === 200 && str_contains($body, "We're preparing the latest sample") && str_contains($body, 'noindex'), 'pending thank-you state shows (noindex)');
-$mail = (string) @file_get_contents("$tmp/mail.log");
-ok(str_contains($mail, '[send sample manually]'), 'owner notification is tagged [send sample manually]');
-ok(str_contains($mail, '"to":"pending@example.com"') && !str_contains($mail, '/download/' . $tok1 . '/","html"'), 'visitor email sent without a link while pending');
-$lead = pdo()->query("SELECT * FROM leads WHERE email='pending@example.com'")->fetch(PDO::FETCH_ASSOC);
-ok($lead['company'] === 'Example Ltd' && $lead['source_page'] === '/hotel-database-sample/' && strlen($lead['ip_hash']) === 64, 'lead stores fields, source page and IP hash');
+$owner = array_values(array_filter(mails(), fn($m) => str_contains($m['subject'], 'Sample: Test Person')));
+ok($owner && str_contains($owner[0]['subject'], '[send sample manually]') && str_starts_with($owner[0]['subject'], '[Lodgingeo] Sample:'), 'owner notification is tagged [send sample manually]');
+$pm = mails_to('pending@example.com');
+ok(count($pm) === 1 && !str_contains($pm[0]['text'], '/download/'), 'visitor email sent without a link while pending');
+$lead = lead_row('pending@example.com');
+ok($lead['company'] === 'Example Ltd' && $lead['source_page'] === '/hotel-database-sample/' && strlen($lead['ip_hash']) === 64 && (int) $lead['is_spam'] === 0, 'lead stores fields, source page and IP hash');
 
-// Same email within 7 days reuses the token.
+// Same email within 7 days reuses the token; at most one visitor email per address per 24 hours.
 [$st, $h] = req('POST', '/sample-request/', $valid('pending@example.com'));
-ok(str_ends_with($h['location'] ?? '', $tok1) && count_rows('leads') === 1, 'repeat request reuses the valid token');
+ok(str_ends_with($h['location'] ?? '', $tok1) && count_where('leads', 'is_spam = 0') === 1, 'repeat request reuses the valid token');
+ok(count(mails_to('pending@example.com')) === 1, 'repeat request sends no second visitor email within 24 hours');
+
+// Content flags: saved as spam, owner email tagged [Possible spam], no email to the visitor.
+[$st] = req('POST', '/sample-request/', array_merge($valid('seo@example.com'), ['company' => 'Best SEO Services Ltd']));
+ok($st === 303 && (lead_row('seo@example.com')['spam_reason'] ?? '') === 'term:seo', 'spam term in company is flagged');
+ok(mails_to('seo@example.com') === [], 'flagged sample request gets no visitor email');
+ok((bool) array_filter(mails(), fn($m) => str_starts_with($m['subject'], '[Lodgingeo][Possible spam] Sample:')), 'flagged sample request reaches the owner tagged [Possible spam]');
+[$st] = req('POST', '/sample-request/', array_merge($valid('nm@example.com'), ['name' => 'Visit www.spam-site.xyz now']));
+ok($st === 303 && (lead_row('nm@example.com')['spam_reason'] ?? '') === 'link_in_name', 'link in the name is flagged');
+[$st] = req('POST', '/sample-request/', array_merge($valid('travel@example.com'), ['company' => 'Hotels.com', 'countries' => 'Seoul, South Korea']));
+ok((int) (lead_row('travel@example.com')['is_spam'] ?? 1) === 0, 'normal companies and places (Hotels.com, Seoul) are not flagged');
 
 // Download path: workbook present.
 $xlsx = "PK\x03\x04" . str_repeat('x', 2048);
 file_put_contents("$tmp/samples/$sampleName", $xlsx);
 [$st, $h] = req('POST', '/sample-request/', $valid('ready@example.com'));
-$tok2 = substr($h['location'] ?? '', strlen('/hotel-database-sample/thank-you/?t='));
-[$st, , $body] = req('GET', '/hotel-database-sample/thank-you/?t=' . $tok2);
+$tok2 = substr($h['location'] ?? '', strlen($thanks));
+[$st, , $body] = req('GET', $thanks . $tok2);
 ok(str_contains($body, '/download/' . $tok2 . '/') && str_contains($body, "We've also emailed you the link."), 'ready thank-you shows the download button');
 [$st, $h, $body] = req('GET', '/download/' . $tok2 . '/');
 ok($st === 200 && $body === $xlsx, '/download/{token}/ streams the xlsx');
@@ -301,7 +383,7 @@ ok(($h['content-disposition'] ?? '') === 'attachment; filename="' . $sampleName 
 ok(($h['x-robots-tag'] ?? '') === 'noindex' && ($h['cache-control'] ?? '') === 'private, no-store', 'download X-Robots-Tag and Cache-Control');
 $cnt = (int) pdo()->query("SELECT download_count FROM leads WHERE token='$tok2'")->fetchColumn();
 ok($cnt === 1, 'download increments the counter');
-ok(str_contains((string) file_get_contents("$tmp/mail.log"), '/download/' . $tok2 . '/'), 'visitor email contains the download link');
+ok(str_contains(mails_to('ready@example.com')[0]['text'] ?? '', '/download/' . $tok2 . '/'), 'visitor email contains the download link');
 [$st] = req('GET', '/download/' . str_repeat('0', 64) . '/');
 ok($st === 410, 'unknown token returns 410');
 $expired = str_repeat('e', 64);
@@ -322,23 +404,86 @@ ok(isset($c['ts'], $c['csrf']), 'contact form has ts and csrf');
 sleep(3);
 [$st, , $body] = req('POST', '/contact-submit/', $c + ['name' => 'Kept Name', 'email' => 'c@example.com', 'message' => '']);
 ok($st === 422 && str_contains($body, 'value="Kept Name"') && str_contains($body, 'Enter a message.'), 'contact error keeps typed values');
-[$st, $h] = req('POST', '/contact-submit/', $c + ['name' => 'Contact Person', 'email' => 'c@example.com', 'company' => 'Acme',
-    'countries' => 'Spain, Greece', 'data' => ['contacts', 'polygons'], 'format' => 'csv', 'frequency' => 'monthly', 'message' => 'Counts for Spain please.']);
+$secretMessage = 'Counts for Spain please, ref ZX-4417.';
+[$st, $h] = req('POST', '/contact-submit/', $c + ['name' => 'Contact Person', 'email' => 'c@example.com', 'company' => 'Acme Hotels Supply',
+    'countries' => 'Spain, Greece', 'data' => ['contacts', 'polygons'], 'format' => 'csv', 'frequency' => 'monthly', 'message' => $secretMessage]);
 ok($st === 303 && ($h['location'] ?? '') === '/contact/?sent=1#contact-form', 'contact form redirects 303 with success');
-ok(count_rows('messages') === 1, 'contact form stores a message');
-$msg = pdo()->query('SELECT * FROM messages')->fetch(PDO::FETCH_ASSOC);
-ok($msg['data_needed'] === 'Contact details, Building polygons' && $msg['frequency'] === 'monthly', 'contact message stores checkboxes and options');
+ok(count_where('messages', 'is_spam = 0') === 1, 'contact form stores a message');
+$msg = message_row('c@example.com');
+ok($msg['data_needed'] === 'Contact details, Building polygons' && $msg['frequency'] === 'monthly' && (int) $msg['is_spam'] === 0, 'contact message stores checkboxes and options');
 [$st, $h, $body] = req('GET', '/contact/?sent=1');
 ok(str_contains($body, 'Your message has been sent') && str_contains($body, 'noindex'), 'contact success message shows (noindex)');
-$mail = (string) file_get_contents("$tmp/mail.log");
-ok(str_contains($mail, '[Lodgingeo] Contact: Contact Person') && str_contains($mail, '"reply_to":"c@example.com"'), 'owner contact notification with Reply-To');
-ok(str_contains($mail, 'We received your message') && str_contains($mail, 'We reply within 24 hours.'), 'sender acknowledgement sent');
+$ownerMail = array_values(array_filter(mails(), fn($m) => str_starts_with($m['subject'], '[Lodgingeo] Contact: Contact Person')));
+ok($ownerMail && $ownerMail[0]['reply_to'] === 'c@example.com' && str_contains($ownerMail[0]['text'], $secretMessage), 'owner contact notification with Reply-To and the full message');
+$ack = mails_to('c@example.com');
+ok(count($ack) === 1 && str_contains($ack[0]['text'], 'Hello Contact Person,') && str_contains($ack[0]['text'], 'We got your message and will reply within 24 hours.')
+    && str_contains($ack[0]['text'], 'Ahmed Maher, Lodgingeo'), 'acknowledgement has the agreed text and signature');
+ok(!str_contains($ack[0]['text'] ?? '', 'ZX-4417') && !str_contains($ack[0]['text'] ?? '', 'Acme') && !str_contains($ack[0]['text'] ?? '', 'Greece'), 'acknowledgement contains no message text or other typed fields');
+[$st] = req('POST', '/contact-submit/', $c + ['name' => 'Contact Person', 'email' => 'c@example.com', 'message' => 'A second question.']);
+ok($st === 303 && count(mails_to('c@example.com')) === 1, 'second message from the same address within 24 hours gets no second acknowledgement');
+
+// Content flag: 3 links.
+[$st] = req('POST', '/contact-submit/', $c + ['name' => 'Link Person', 'email' => 'links@example.com',
+    'message' => 'See http://a.example/x and https://b.example/y and www.c.example today']);
+$lm = message_row('links@example.com');
+ok($st === 303 && (int) ($lm['is_spam'] ?? 0) === 1 && ($lm['spam_reason'] ?? '') === 'links_in_message', 'message with 3 links is saved as spam (links_in_message)');
+ok((bool) array_filter(mails(), fn($m) => str_starts_with($m['subject'], '[Lodgingeo][Possible spam] Contact: Link Person')), 'message with 3 links reaches the owner tagged [Possible spam]');
+ok(mails_to('links@example.com') === [], 'message with 3 links gets no auto-reply');
+
+// Home short form.
 [, , $html] = req('GET', '/');
 $s = form_fields($html, 'contact-short');
 sleep(3);
 [$st, $h] = req('POST', '/contact-submit/', $s + ['name' => 'Short Form', 'email' => 's@example.com', 'message' => 'Hello']);
 ok($st === 303 && ($h['location'] ?? '') === '/?sent=1#contact', 'home short contact form works');
-ok(count_rows('messages') === 2, 'short form stores a message');
+ok(message_row('s@example.com') !== [] && (int) message_row('s@example.com')['is_spam'] === 0, 'short form stores a message');
+
+// Rate limit across all forms combined.
+write_config(['RATE_LIMIT_IP_HOUR' => 1]);
+$sent = count(mails());
+[$st, $h] = req('POST', '/contact-submit/', $c + ['name' => 'Rate Person', 'email' => 'rl@example.com', 'message' => 'Hello again']);
+ok($st === 303 && (message_row('rl@example.com')['spam_reason'] ?? '') === 'rate_limit_ip', 'over the combined per-IP limit: saved as spam with the normal success response');
+ok(count(mails()) === $sent, 'rate-limited submission sends no email');
+write_config();
+
+// ---------------------------------------------------------------- Turnstile (Cloudflare's published test keys only)
+$tsSitePass = '1x00000000000000000000AA';
+$tsSecretPass = '1x0000000000000000000000000000000AA';
+$tsSecretFail = '2x0000000000000000000000000000000AA';
+$tsDummy = 'XXXX.DUMMY.TOKEN.XXXX';
+write_config(['TURNSTILE_SITE_KEY' => $tsSitePass, 'TURNSTILE_SECRET' => $tsSecretPass]);
+foreach (['/' => ['sample-form', 'contact-short'], '/hotel-database-sample/' => ['sample-form'], '/contact/' => ['contact-form']] as $p => $ids) {
+    [$st, $h, $html] = req('GET', $p);
+    foreach ($ids as $id) {
+        preg_match('~<form[^>]*id="' . $id . '"[^>]*>(.*?)</form>~s', $html, $fm);
+        ok(str_contains($fm[1] ?? '', 'class="cf-turnstile" data-sitekey="' . $tsSitePass . '"'), "Turnstile widget inside #$id on $p");
+    }
+    ok(str_contains($html, '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"'), "Turnstile script loads on $p");
+    ok(!str_contains($html, $tsSecretPass), "Turnstile secret never appears in the HTML of $p");
+    $csp = $h['content-security-policy'] ?? '';
+    foreach (['script-src', 'frame-src', 'connect-src'] as $dir) {
+        ok(str_contains(csp_directive($csp, $dir), 'https://challenges.cloudflare.com'), "CSP $dir allows challenges.cloudflare.com on $p");
+    }
+}
+[, , $html] = req('GET', '/contact/');
+$t = form_fields($html, 'contact-form');
+[, , $html] = req('GET', '/hotel-database-sample/');
+$ts = form_fields($html, 'sample-form');
+sleep(3);
+$rows = count_rows('messages') + count_rows('leads');
+$sent = count(mails());
+[$st, , $body] = req('POST', '/contact-submit/', $t + ['name' => 'No Token', 'email' => 'notoken@example.com', 'message' => 'Hello']);
+ok($st === 400 && str_contains($body, 'Please try again, or email maher@lodgingeo.com.'), 'contact POST without a Turnstile token is refused');
+[$st, , $body] = req('POST', '/sample-request/', $ts + ['name' => 'No Token', 'email' => 'notoken2@example.com']);
+ok($st === 400 && str_contains($body, 'Please try again, or email maher@lodgingeo.com.'), 'sample POST without a Turnstile token is refused');
+ok(count_rows('messages') + count_rows('leads') === $rows && count(mails()) === $sent, 'refused Turnstile submissions save nothing and send nothing');
+[$st] = req('POST', '/contact-submit/', $t + ['name' => 'Token Pass', 'email' => 'tspass@example.com', 'message' => 'Hello', 'cf-turnstile-response' => $tsDummy]);
+ok($st === 303 && (int) (message_row('tspass@example.com')['is_spam'] ?? 1) === 0 && count(mails_to('tspass@example.com')) === 1, 'always-pass test key: submission accepted and acknowledged');
+write_config(['TURNSTILE_SITE_KEY' => $tsSitePass, 'TURNSTILE_SECRET' => $tsSecretFail]);
+$rows = count_rows('messages') + count_rows('leads');
+[$st, , $body] = req('POST', '/contact-submit/', $t + ['name' => 'Token Fail', 'email' => 'tsfail@example.com', 'message' => 'Hello', 'cf-turnstile-response' => $tsDummy]);
+ok($st === 400 && str_contains($body, 'Please try again, or email maher@lodgingeo.com.') && count_rows('messages') + count_rows('leads') === $rows, 'always-fail test key: submission refused and nothing saved');
+write_config();
 
 // ---------------------------------------------------------------- maintenance hook (lookup + erase)
 file_put_contents("$tmp/job.json", json_encode(['lookup' => ['s@example.com'], 'erase' => ['s@example.com']]));
@@ -346,7 +491,7 @@ req('GET', '/faq/');
 $rep = json_decode((string) @file_get_contents("$tmp/report.json"), true);
 ok(!is_file("$tmp/job.json"), 'maintenance job file is consumed');
 ok(count($rep['lookup']['s@example.com']['messages'] ?? []) === 1 && ($rep['erased']['s@example.com']['messages'] ?? 0) === 1, 'maintenance lookup and erase work');
-ok(count_rows('messages') === 1, 'erased message is gone');
+ok(message_row('s@example.com') === [], 'erased message is gone');
 [$st] = req('GET', '/.lodgingeo-maintenance.json');
 ok(in_array($st, [403, 404], true), 'maintenance job path is denied');
 
