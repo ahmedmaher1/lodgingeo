@@ -151,6 +151,14 @@ function request_path(): string
 
 function client_ip(): string
 {
+    $header = (string) cfg('CLIENT_IP_HEADER', '');
+    if ($header !== '') {
+        $key = 'HTTP_' . strtoupper(str_replace('-', '_', $header));
+        $first = trim(explode(',', (string) ($_SERVER[$key] ?? ''))[0]);
+        if (filter_var($first, FILTER_VALIDATE_IP)) {
+            return $first;
+        }
+    }
     return (string) ($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
 }
 

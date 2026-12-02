@@ -5,7 +5,7 @@
  */
 declare(strict_types=1);
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 function db(): PDO
 {
@@ -105,5 +105,14 @@ function db_migrate(PDO $pdo): void
         }
         $stmt = $pdo->prepare('INSERT INTO schema_version (version, applied_at) VALUES (?, ?)');
         $stmt->execute([1, gmdate('Y-m-d H:i:s')]);
+    }
+    if ($current < 2) {
+        // Spam sorting: hard failures and content-flagged submissions are kept, marked, and never emailed back.
+        foreach (['leads', 'messages'] as $table) {
+            $pdo->exec("ALTER TABLE $table ADD COLUMN is_spam TINYINT NOT NULL DEFAULT 0");
+            $pdo->exec("ALTER TABLE $table ADD COLUMN spam_reason VARCHAR(100) NULL");
+        }
+        $stmt = $pdo->prepare('INSERT INTO schema_version (version, applied_at) VALUES (?, ?)');
+        $stmt->execute([2, gmdate('Y-m-d H:i:s')]);
     }
 }

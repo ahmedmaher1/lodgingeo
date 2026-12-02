@@ -20,6 +20,10 @@ function load_server_config(): ?array
     if (is_file($incoming)) {
         if (@rename($incoming, $outside)) {
             @chmod($outside, 0600);
+            // Make sure no worker keeps serving the previous config from the opcode cache.
+            if (function_exists('opcache_invalidate')) {
+                @opcache_invalidate($outside, true);
+            }
         }
     }
     $candidates = array_filter([getenv('LODGINGEO_CONFIG') ?: null, $outside]);
@@ -94,6 +98,7 @@ function send_security_headers(): void
     if (turnstile_enabled()) {
         $script  .= ' https://challenges.cloudflare.com';
         $frame    = 'https://challenges.cloudflare.com';
+        $connect .= ' https://challenges.cloudflare.com';
     }
     if (cfg('GA4_ID')) {
         $script  .= ' https://www.googletagmanager.com';

@@ -16,6 +16,9 @@
 </div>
 <p>When you download the sample we record the number and time of downloads made with your link.</p>
 
+<h2 id="spam-protection">Spam protection</h2>
+<p>To stop automated spam, the forms use Cloudflare Turnstile, which checks that a person is sending them. For this check Cloudflare receives technical information about your browser and your IP address. See <a href="https://www.cloudflare.com/turnstile-privacy-policy/">Cloudflare's Turnstile privacy notice</a>. Submissions that look automated are kept in the same retention period and are not answered.</p>
+
 <h2 id="cookies">Cookies and analytics</h2>
 <p>The site does not use analytics or advertising cookies by default. A session cookie may be set when you arrive from a campaign link or another website, so that the source can be attached to a form you send; it expires when you close your browser. If analytics are ever enabled, you will be asked first, and nothing loads unless you accept.</p>
 
