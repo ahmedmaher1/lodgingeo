@@ -77,16 +77,21 @@ foreach ($m[1] as $loc) {
     }
 }
 
-// Canonical redirects.
+// Canonical redirects: first response is a 301 and the chain ends at the canonical URL.
 $host = (string) parse_url($base, PHP_URL_HOST);
-foreach (["http://$host/" => "$base/", "https://www.$host/" => "$base/", "http://www.$host/" => "$base/", "$base/index.php" => '/', "$base/data" => '/data/'] as $from => $to) {
-    [$st, $h] = get($from);
-    $loc = $h['location'] ?? '';
+foreach (["http://$host/" => "$base/", "https://www.$host/" => "$base/", "http://www.$host/" => "$base/", "$base/index.php" => "$base/", "$base/data" => "$base/data/"] as $from => $to) {
+    [$st] = get($from);
     if ($st === 0) {
         echo "SKIP: $from not reachable from this network (plain HTTP blocked by a proxy?)\n";
         continue;
     }
-    ok($st === 301 && ($loc === $to || $loc === "$base$to" || rtrim($loc, '/') === rtrim($to, '/')), "$from 301 -> $to (got $st $loc)");
+    $ch = curl_init($from);
+    curl_setopt_array($ch, [CURLOPT_NOBODY => true, CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 5, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30]);
+    curl_exec($ch);
+    $final = (string) curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
+    $hops = (int) curl_getinfo($ch, CURLINFO_REDIRECT_COUNT);
+    curl_close($ch);
+    ok($st === 301 && $final === $to && $hops <= 2, "$from 301 -> $to ($hops hops, ends at $final)");
 }
 
 // robots.txt
@@ -106,6 +111,39 @@ foreach (['/.git/config', '/inc/site.php', '/data/columns.json', '/storage/sampl
 ok($st === 404 && str_contains($body, 'noindex'), '/nope/ 404 noindex');
 [$st, $h] = get("$base/whatsapp/");
 ok($st === 302 && str_starts_with($h['location'] ?? '', 'https://wa.me/'), '/whatsapp/ 302 to wa.me');
+
+// Turnstile on all three forms (active once the keys are in the server config).
+[, $h, $contact] = get("$base/contact/?lc=" . time());
+if (!str_contains($contact, 'class="cf-turnstile"')) {
+    echo "SKIP: Turnstile not active (no keys in lodgingeo-config.php)\n";
+} else {
+    foreach (["$base/?lc=" . time() => ['sample-form', 'contact-short'], "$base/hotel-database-sample/?lc=" . time() => ['sample-form'], "$base/contact/?lc=" . time() => ['contact-form']] as $url => $ids) {
+        [$st, $hh, $html] = get($url);
+        foreach ($ids as $id) {
+            preg_match('~<form[^>]*id="' . $id . '"[^>]*>(.*?)</form>~s', $html, $fm);
+            ok(str_contains($fm[1] ?? '', 'class="cf-turnstile"'), "Turnstile widget inside #$id on " . parse_url($url, PHP_URL_PATH));
+        }
+        ok(str_contains($html, 'https://challenges.cloudflare.com/turnstile/v0/api.js'), 'Turnstile script on ' . parse_url($url, PHP_URL_PATH));
+        foreach (['script-src', 'frame-src', 'connect-src'] as $dir) {
+            ok((bool) preg_match('~(^|;|, )\s*' . $dir . ' [^;]*https://challenges\.cloudflare\.com~', $hh['content-security-policy'] ?? ''), "CSP $dir allows challenges.cloudflare.com on " . parse_url($url, PHP_URL_PATH));
+        }
+    }
+    // A POST without a token must be refused before anything is saved or emailed.
+    preg_match('~<form[^>]*id="contact-form"[^>]*>(.*?)</form>~s', $contact, $fm);
+    preg_match_all('~<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"~', $fm[1] ?? '', $mm, PREG_SET_ORDER);
+    $post = ['website' => '', 'name' => 'Live check (no token)', 'email' => 'maher+notoken@lodgingeo.com', 'message' => 'Automated check: this must be refused.'];
+    foreach ($mm as $x) {
+        $post[$x[1]] = html_entity_decode($x[2], ENT_QUOTES);
+    }
+    sleep(4);
+    $ch = curl_init("$base/contact-submit/");
+    curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => http_build_query($post), CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30,
+        CURLOPT_HTTPHEADER => ["Origin: $base"]]);
+    $body = (string) curl_exec($ch);
+    $st = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    ok($st === 400 && str_contains($body, 'Please try again, or email maher@lodgingeo.com.'), 'POST without a Turnstile token is refused');
+}
 
 echo "\n$passes passed, $fails failed\n";
 exit($fails ? 1 : 0);
